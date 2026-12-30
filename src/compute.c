@@ -6,14 +6,12 @@
 #include <time.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
-/* Device memory that holds page-aligned ranges of arenas: ranges that several
- * arenas use in turn (the residency design's shared region), whose contents
- * alias, so that a user restores what it needs before running, or several
- * contents for the same ranges (session slots), of which select binds one. */
+/* Device memory that several arenas use in turn (the residency design's
+ * shared region): one arena wholly, or a page-aligned range of others.
+ * Their contents alias, so a user restores what it needs before running. */
 struct CitriRegion {
     VkDevice device;
     VkDeviceMemory memory;  // VK_NULL_HANDLE while released
@@ -22,16 +20,11 @@ struct CitriRegion {
     Compute **users;        // the arenas placed in it, for rebinding
 };
 
-/* A range of an arena that lives in a region. */
-typedef struct {
-    CitriRegion *region;
-    VkDeviceSize start, length, offset; // in the arena, and in the region
-} Placement;
-
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32, sparse;
+    int owns_device, wave32, sparse;
+    CitriMode profile_mode, recording_mode;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -43,12 +36,15 @@ struct Compute {
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
-    /* Ranges of the arena that live in regions, ascending. image keeps host
-     * copies of ranges to restore after another user of a region overwrote
-     * them. side is a device buffer of the arena's own (the verifier's
-     * feature ring). */
-    Placement *placements;
-    uint32_t placement_count;
+    /* With a region, region_count ranges of the arena (byte start and
+     * length pairs in region_ranges, ascending) live consecutively in the
+     * region from region_offset; one range of the whole size places all of
+     * the arena. image keeps host copies of ranges to restore after another
+     * user of the region overwrote them. side is a device buffer of the
+     * arena's own (the verifier's feature ring). */
+    CitriRegion *region;
+    VkDeviceSize region_offset, *region_ranges;
+    uint32_t region_count;
     uint32_t image_count;
     VkBuffer side;
     VkDeviceMemory side_memory;
@@ -68,11 +64,12 @@ struct Compute {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
+    /* cmd is the schedule being recorded; decode is the first one. */
+    VkCommandBuffer cmd, schedules[CITRI_KINDS][CITRI_SUBTYPES];
     VkQueryPool timers;
+    VkFence done; /* the completion of runs that this arena starts */
     float timestamp_ns;
     uint32_t timed_dispatches;
-    VkFence done; /* the completion of runs that this arena starts */
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
 
@@ -106,7 +103,7 @@ void citri_free(Compute *c) {
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
     free(c->image_copies);
-    free(c->placements);
+    free(c->region_ranges);
     free(c);
 }
 
@@ -175,7 +172,9 @@ static VkResult check_budget(Compute *c, uint32_t type, VkDeviceSize size) {
 // CPU-written arenas and readback spans live in system memory: the arena is
 // copied to device memory by citri_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
+// The resident buffer handles GPU arithmetic; readback spans also carry tens
+// of KiB of features per accepted token back to the CPU.
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -192,7 +191,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
-        int score=2*cached + !local;
+        int score=transfer ? 2*cached + !local : local;
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -208,18 +207,21 @@ fail:
 }
 
 /* Citri's matrix kernels are written for the RDNA3 fragment layout (RDNA4
- * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+ * lays fragments out differently, #5). RDNA 3.5 (gfx115x) keeps the layout.
+ * Product names identify RDNA3 and 3.5 under any driver; RADV also names the
+ * chip (NAVI3x, or GFX11xx for integrated GPUs). */
 static int rdna3(const VkPhysicalDeviceProperties *props) {
-    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11",
+                                        "8060S", "8050S", "8040S", "890M"};
     if (props->vendorID != 0x1002) return 0;
     for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
         if (strstr(props->deviceName, names[i])) return 1;
     return 0;
 }
 
-/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
- * (the target), then another discrete GPU, then an integrated one. */
+/* The GPU at index, or else the most preferred RDNA3 Radeon: a Strix Halo
+ * integrated GPU (8060S/8050S/8040S/890M) first, then an RX 7900 XTX, then
+ * another discrete GPU, then another integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
     uint32_t count = 0;
@@ -229,7 +231,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
     rc = vkEnumeratePhysicalDevices(instance, &count, devices);
     if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(devices); return rc; }
-    int best = -1, best_rank = 3;
+    int best = -1, best_rank = 4;
     for (uint32_t i = 0; i < count; ++i) {
         if (index >= 0 && i != (uint32_t)index) continue;
         VkPhysicalDeviceProperties p;
@@ -240,7 +242,9 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
                          "Vulkan GPU %u is %s. Citri requires an RDNA3 Radeon.", i, p.deviceName);
             continue;
         }
-        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
+        int strix = strstr(p.deviceName, "8060S") || strstr(p.deviceName, "8050S") ||
+                    strstr(p.deviceName, "8040S") || strstr(p.deviceName, "890M");
+        int rank = strix ? 0 : strstr(p.deviceName, "7900 XTX") ? 1 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 3;
         if (rank < best_rank) { best = (int)i; best_rank = rank; *props = p; }
     }
     if (best >= 0) {
@@ -258,6 +262,8 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
+
+
 
 /* The device-local memory this process may still allocate on the GPU that
  * citri_create would pick (the memory budget less this process's usage, in
@@ -286,6 +292,25 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
     }
     vkDestroyInstance(instance, NULL);
     return rc;
+}
+
+uint64_t citri_max_memory_allocation_size(int gpu_index) {
+    uint64_t bytes = 0;
+    VkInstance instance;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    if (vkCreateInstance(&info, NULL, &instance) != VK_SUCCESS) return 0;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    if (select_gpu(instance, gpu_index, &gpu, &props, error) == VK_SUCCESS) {
+        VkPhysicalDeviceVulkan11Properties v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &v11};
+        vkGetPhysicalDeviceProperties2(gpu, &props2);
+        bytes = v11.maxMemoryAllocationSize;
+    }
+    vkDestroyInstance(instance, NULL);
+    return bytes;
 }
 
 int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
@@ -376,7 +401,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes));
+    CHECK(create_mapped_buffer(c,bytes,0));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
     VkDescriptorSetLayoutBinding binding[8];
@@ -438,21 +463,22 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
-    c->profile_mode = getenv("CITRI_PROFILE_PROMPT") ? 1 : 0;
+    c->schedules[CITRI_PREFILL][0] = c->cmd;
+    c->recording_mode = CITRI_MODE(CITRI_PREFILL, 0);
+    // CITRI_PROFILE_PROMPT times the prompt batch, which citri_begin_prompt
+    // names; otherwise decode, unless a verification width is chosen.
+    c->profile_mode = getenv("CITRI_PROFILE_PROMPT") ? CITRI_MODE(CITRI_NONE, 0) : CITRI_MODE(CITRI_PREFILL, 0);
     const char *width = getenv("CITRI_PROFILE_VERIFY_WIDTH");
     if (width) {
-        // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
-        static const uint8_t modes[] = {2,16,3,17,18,19,4};
-        int wide = !strcmp(width, "16"); // MuseVerifierGraph's mode 20
-        if (!wide && (width[0] < '2' || width[0] > '8' || width[1])) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-        c->profile_mode = wide ? 20 : modes[width[0] - '2'];
+        if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        c->profile_mode = CITRI_MODE(CITRI_VERIFY, width[0] - '0');
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
-    if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
+    if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || getenv("CITRI_PROFILE_PROMPT") || width)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
-        if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+        if (c->profile_mode == c->recording_mode) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     *out = c;
@@ -512,74 +538,71 @@ static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAcce
 
 // Upload the initialized arena once. Only the per-token input and output ranges
 // cross the host bus on replay. The other callers can still use a mapped arena.
-// Changes what the buffers are bound to, and waits until it is done.
-static VkResult bind_sparse(VkDevice device, VkQueue queue, uint32_t count, const VkSparseBufferMemoryBindInfo *buffers) {
-    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = count, .pBufferBinds = buffers};
-    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fence;
-    VkResult rc = vkCreateFence(device, &fi, NULL, &fence);
-    if (rc != VK_SUCCESS) return rc;
-    rc = vkQueueBindSparse(queue, 1, &bind, fence);
-    if (rc == VK_SUCCESS) rc = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-    vkDestroyFence(device, fence, NULL);
-    return rc;
-}
-
 static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     // Arenas in a region are always bound sparsely, so that the region's
     // memory can be freed and replaced without touching the buffer.
-    int sparse = c->placement_count > 0;
+    int sparse = c->region != NULL;
     if (sparse)
         bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
-    if (sparse) {
-        uint32_t type = c->placements[0].region->type;
-        VkDeviceSize placed = 0, end = 0;
+    if (c->region) {
+        CitriRegion *r = c->region;
+        if (!(req.memoryTypeBits & (1u << r->type)) || c->region_offset % req.alignment)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        VkDeviceSize shared = 0, end = 0;
         // A range to the arena's end covers the buffer's rounded size.
-        Placement *last = &c->placements[c->placement_count-1];
-        if (last->start + last->length == c->bytes) last->length = req.size - last->start;
-        for (uint32_t k = 0; k < c->placement_count; ++k) {
-            Placement *p = &c->placements[k];
-            if (p->region->type != type || !(req.memoryTypeBits & (1u << type)) || p->offset % req.alignment ||
-                p->start < end || p->start % req.alignment || p->length % req.alignment ||
-                p->start + p->length > req.size || p->region->base + p->offset + p->length > p->region->bytes)
+        if (c->region_ranges[2*c->region_count-2] + c->region_ranges[2*c->region_count-1] == c->bytes)
+            c->region_ranges[2*c->region_count-1] = req.size - c->region_ranges[2*c->region_count-2];
+        for (uint32_t k = 0; k < c->region_count; ++k) {
+            VkDeviceSize start = c->region_ranges[2*k], length = c->region_ranges[2*k+1];
+            if (start < end || start % req.alignment || length % req.alignment || start + length > req.size)
                 return VK_ERROR_INITIALIZATION_FAILED;
-            placed += p->length;
-            end = p->start + p->length;
+            shared += length;
+            end = start + length;
         }
+        if (c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
         // The arena's own memory holds the bytes around the ranges, in order.
-        VkDeviceSize own = req.size - placed;
+        VkDeviceSize own = req.size - shared;
         if (own) {
-            CHECK(check_budget(c, type, own));
+            CHECK(check_budget(c, r->type, own));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                .allocationSize = own, .memoryTypeIndex = type};
+                .allocationSize = own, .memoryTypeIndex = r->type};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
         }
-        VkSparseMemoryBind *binds = calloc(2*c->placement_count + 1, sizeof(*binds));
+        VkSparseMemoryBind *binds = calloc(2*c->region_count + 1, sizeof(*binds));
         if (!binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         uint32_t n = 0;
-        VkDeviceSize at = 0, own_at = 0;
-        for (uint32_t k = 0; k <= c->placement_count; ++k) {
-            VkDeviceSize start = k < c->placement_count ? c->placements[k].start : req.size;
+        VkDeviceSize at = 0, own_at = 0, region_at = c->region->base + c->region_offset;
+        for (uint32_t k = 0; k <= c->region_count; ++k) {
+            VkDeviceSize start = k < c->region_count ? c->region_ranges[2*k] : req.size;
             if (start > at) {
                 binds[n++] = (VkSparseMemoryBind){.resourceOffset = at, .size = start - at, .memory = c->local_memory,
                                                   .memoryOffset = own_at};
                 own_at += start - at;
             }
-            if (k == c->placement_count) break;
-            Placement *p = &c->placements[k];
-            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = p->length, .memory = p->region->memory,
-                                              .memoryOffset = p->region->base + p->offset};
-            at = start + p->length;
+            if (k == c->region_count) break;
+            VkDeviceSize length = c->region_ranges[2*k+1];
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = length, .memory = r->memory,
+                                              .memoryOffset = region_at};
+            region_at += length;
+            at = start + length;
         }
         VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
-        rc = bind_sparse(c->device, c->queue, 1, &buffer);
+        VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence;
+        rc = vkCreateFence(c->device, &fi, NULL, &fence);
+        if (rc == VK_SUCCESS) {
+            rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
+            if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+            vkDestroyFence(c->device, fence, NULL);
+        }
         free(binds);
         return rc;
     }
@@ -644,25 +667,30 @@ void citri_region_free(CitriRegion *r) {
 
 // Binds every user's ranges to memory (VK_NULL_HANDLE unbinds them).
 static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
-    if (!r->user_count) return VK_SUCCESS;
-    uint32_t total = 0, n = 0;
-    for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->placement_count;
-    VkSparseMemoryBind *binds = calloc(total, sizeof(*binds));
-    VkSparseBufferMemoryBindInfo *infos = calloc(r->user_count, sizeof(*infos));
-    VkResult rc = VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (binds && infos) {
-        for (uint32_t u = 0; u < r->user_count; ++u) {
-            Compute *c = r->users[u];
-            infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .pBinds = binds + n};
-            for (uint32_t k = 0; k < c->placement_count; ++k) {
-                Placement *p = &c->placements[k];
-                if (p->region != r) continue;
-                binds[n++] = (VkSparseMemoryBind){.resourceOffset = p->start, .size = p->length, .memory = memory,
-                                                  .memoryOffset = memory ? r->base + p->offset : 0};
-                ++infos[u].bindCount;
-            }
+    VkResult rc = VK_SUCCESS;
+    uint32_t total = 0;
+    for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->region_count;
+    VkSparseMemoryBind *binds = calloc(total ? total : 1, sizeof(*binds));
+    VkSparseBufferMemoryBindInfo *infos = calloc(r->user_count ? r->user_count : 1, sizeof(*infos));
+    if (!binds || !infos) { free(binds); free(infos); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    uint32_t n = 0;
+    for (uint32_t u = 0; u < r->user_count; ++u) {
+        Compute *c = r->users[u];
+        VkDeviceSize at = r->base + c->region_offset;
+        infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .bindCount = c->region_count, .pBinds = binds + n};
+        for (uint32_t k = 0; k < c->region_count; ++k) {
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = c->region_ranges[2*k], .size = c->region_ranges[2*k+1],
+                                              .memory = memory, .memoryOffset = memory ? at : 0};
+            at += c->region_ranges[2*k+1];
         }
-        rc = bind_sparse(r->device, r->users[0]->queue, r->user_count, infos);
+    }
+    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = r->user_count, .pBufferBinds = infos};
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    if (r->user_count && (rc = vkCreateFence(r->device, &fi, NULL, &fence)) == VK_SUCCESS) {
+        rc = vkQueueBindSparse(r->users[0]->queue, 1, &bind, fence);
+        if (rc == VK_SUCCESS) rc = vkWaitForFences(r->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(r->device, fence, NULL);
     }
     free(binds);
     free(infos);
@@ -681,6 +709,23 @@ int citri_region_release(CitriRegion *r) {
     return VK_SUCCESS;
 }
 
+/* Binds the users' ranges from base bytes on in the region, which holds
+ * several contents for them. Nothing else about the arenas changes. */
+int citri_region_select(CitriRegion *r, uint64_t base) {
+    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t u = 0; u < r->user_count; ++u) {
+        VkDeviceSize end = base + r->users[u]->region_offset;
+        for (uint32_t k = 0; k < r->users[u]->region_count; ++k) end += r->users[u]->region_ranges[2*k+1];
+        if (end > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
+    if (rc != VK_SUCCESS) return rc;
+    VkDeviceSize before = r->base;
+    r->base = base;
+    if ((rc = bind_region_users(r, r->memory)) != VK_SUCCESS) r->base = before;
+    return rc;
+}
+
 /* New memory for a released region, checked against the VRAM budget and
  * bound where the old was. Its contents are undefined: users restore them. */
 int citri_region_acquire(CitriRegion *r) {
@@ -693,23 +738,6 @@ int citri_region_acquire(CitriRegion *r) {
     if ((rc = bind_region_users(r, memory)) != VK_SUCCESS) { vkFreeMemory(r->device, memory, NULL); return rc; }
     r->memory = memory;
     return VK_SUCCESS;
-}
-
-/* Binds every user's ranges to the memory base bytes into the region, once the
- * queue is idle: the same arenas with other contents there. */
-int citri_region_select(CitriRegion *r, uint64_t base) {
-    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t u = 0; u < r->user_count; ++u)
-        for (uint32_t k = 0; k < r->users[u]->placement_count; ++k) {
-            Placement *p = &r->users[u]->placements[k];
-            if (p->region == r && base + p->offset + p->length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-        }
-    VkDeviceSize before = r->base;
-    VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
-    if (rc != VK_SUCCESS) return rc;
-    r->base = base;
-    if ((rc = bind_region_users(r, r->memory)) != VK_SUCCESS) r->base = before;
-    return rc;
 }
 
 // The GPU's PCI address as "domain:bus:device.function", in lower case.
@@ -737,27 +765,21 @@ uint64_t citri_region_alignment(Compute *c) {
 
 /* Place count ranges of the arena (byte start and length pairs, ascending
  * and page-aligned) consecutively in the region from offset, before the
- * upload; one range of the arena's whole size places all of it. Other ranges
- * may be in other regions. */
+ * upload; one range of the arena's whole size places all of it. */
 int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uint64_t *ranges, uint32_t count) {
-    if (c->local_buffer || !r || r->device != c->device || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    if (c->local_buffer || c->region || !r || r->device != c->device || !count) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t k = 0; k < count; ++k)
         if (!ranges[2*k+1] || ranges[2*k] + ranges[2*k+1] > c->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t k = 0; k < c->placement_count; ++k)
-        if (c->placements[k].region == r) return VK_ERROR_INITIALIZATION_FAILED;
-    Placement *placements = realloc(c->placements, (c->placement_count + count) * sizeof(*placements));
-    if (!placements) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    c->placements = placements;
+    c->region_ranges = malloc(2 * count * sizeof(*c->region_ranges));
+    if (!c->region_ranges) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memcpy(c->region_ranges, ranges, 2 * count * sizeof(*c->region_ranges));
     Compute **users = realloc(r->users, (r->user_count + 1) * sizeof(*users));
     if (!users) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    r->users = users;
     users[r->user_count++] = c;
-    for (uint32_t k = 0; k < count; ++k) {
-        uint32_t i = c->placement_count++;
-        for (; i > 0 && placements[i-1].start > ranges[2*k]; --i) placements[i] = placements[i-1];
-        placements[i] = (Placement){.region = r, .start = ranges[2*k], .length = ranges[2*k+1], .offset = offset};
-        offset += ranges[2*k+1];
-    }
+    r->users = users;
+    c->region_count = count;
+    c->region = r;
+    c->region_offset = offset;
     return VK_SUCCESS;
 }
 
@@ -952,7 +974,7 @@ int citri_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             if (!(spans[i].device>>32))
@@ -1129,37 +1151,45 @@ void citri_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uin
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-// Record a second schedule against the same resident weights and recurrent state.
-int citri_begin_prompt(Compute *c) {
-    c->decode_cmd = c->cmd;
-    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->prompt_cmd);
-    if (rc != VK_SUCCESS) return rc;
-    c->cmd = c->prompt_cmd;
-    c->recording_mode = 1;
-    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    rc = vkBeginCommandBuffer(c->cmd, &begin);
-    if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
-    return rc;
+static VkCommandBuffer *schedule(Compute *c, CitriMode mode) {
+    uint32_t kind = CITRI_MODE_KIND(mode), subtype = CITRI_MODE_SUBTYPE(mode);
+    return kind < CITRI_KINDS && subtype < CITRI_SUBTYPES ? &c->schedules[kind][subtype] : NULL;
 }
 
-// Extra reusable schedules share the resident arena (verification widths and
-// state copies). Each chain submission selects the same slot in every group.
-int citri_begin_extra(Compute *c, unsigned slot) {
-    if (slot >= EXTRA_COMMANDS || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!c->decode_cmd) c->decode_cmd = c->cmd;
+// Further schedules share the resident arena (prompt tails, verification
+// widths and state copies). Each chain submission selects the same mode in
+// every group.
+int citri_begin_extra(Compute *c, CitriMode mode) {
+    VkCommandBuffer *slot = schedule(c, mode);
+    if (!slot || *slot) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->extra[slot]);
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, slot);
     if (rc != VK_SUCCESS) return rc;
-    c->cmd = c->extra[slot];
-    c->recording_mode = (int)slot + 2;
+    c->cmd = *slot;
+    c->recording_mode = mode;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     return rc;
+}
+
+// The prompt batch: a prefill mode that CITRI_PROFILE_PROMPT times.
+int citri_begin_prompt(Compute *c, CitriMode mode) {
+    if (CITRI_MODE_KIND(mode) != CITRI_PREFILL) return VK_ERROR_INITIALIZATION_FAILED;
+    if (getenv("CITRI_PROFILE_PROMPT")) c->profile_mode = mode;
+    return citri_begin_extra(c, mode);
+}
+
+// Replace a recorded schedule with a fresh recording, freeing the old command
+// buffer. Used for the head graph's scalar logits of a last prompt row whose
+// lane varies per prompt.
+int citri_rebegin_extra(Compute *c, CitriMode mode) {
+    VkCommandBuffer *slot = schedule(c, mode);
+    if (!slot) return VK_ERROR_INITIALIZATION_FAILED;
+    if (*slot) { vkFreeCommandBuffers(c->device, c->commands, 1, slot); *slot = NULL; }
+    return citri_begin_extra(c, mode);
 }
 
 // The verifier copies disjoint live/saved state ranges under one dependency.
@@ -1168,16 +1198,6 @@ void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) 
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdCopyBuffer(c->cmd, c->local_buffer, c->local_buffer, count, copies);
-    memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-}
-
-// Fills disjoint device ranges ([offset, bytes] pairs) with zeros.
-void citri_clear(Compute *c, const uint64_t *ranges, uint32_t count) {
-    if (!count) return;
-    memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    for (uint32_t i=0; i<count; ++i) vkCmdFillBuffer(c->cmd, c->local_buffer, ranges[2*i], ranges[2*i+1], 0);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
@@ -1212,14 +1232,13 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
     for (uint32_t s = 0; s < n; ++s) {
-        uint32_t length = steps[2*s], mode = steps[2*s+1];
-        if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+        uint32_t length = steps[2*s];
+        CitriMode mode = steps[2*s+1];
+        if (!length || length > count) return VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t i = 0; i < length; ++i) {
-            Compute *c = groups[i];
-            VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
-                                  mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
-            if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
-            cmds[total++] = cmd;
+            VkCommandBuffer *cmd = schedule(groups[i], mode);
+            if (!cmd || !*cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            cmds[total++] = *cmd;
         }
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
@@ -1229,27 +1248,29 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     return rc == VK_SUCCESS ? wait_run(c, poll) : rc;
 }
 
-int citri_run_chain(Compute **groups, uint32_t count, int mode, int poll) {
-    uint32_t step[] = {count,(uint32_t)mode};
+int citri_run_chain(Compute **groups, uint32_t count, CitriMode mode, int poll) {
+    uint32_t step[] = {count,mode};
     return run_sequence(groups,count,step,1,poll);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
 // forecast, so the CPU only waits for the completed candidate lattice.
-int citri_run_draft(Compute *c, uint32_t inject_mode) {
-    if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
-    uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2,0);
+int citri_run_draft(Compute *c, CitriMode inject) {
+    if (CITRI_MODE_KIND(inject) != CITRI_INJECT) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t steps[]={1,inject,1,CITRI_MODE(CITRI_PREFILL,0)};
+    return run_sequence(&c,1,steps,2,1);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
-int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
-    if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+int citri_run_target(Compute **groups, uint32_t count, int head, CitriMode mode, CitriMode restore, int checkpoint) {
+    uint32_t kind = CITRI_MODE_KIND(restore);
+    if (count < 2 || (kind != CITRI_NONE && kind != CITRI_RESTORE && kind != CITRI_COMMIT)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
-    if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
-    if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
+    if (kind != CITRI_NONE) { steps[2*n] = trunk; steps[2*n+1] = restore; ++n; }
+    if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = CITRI_MODE(CITRI_SAVE,0); ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1,0);
+    // Prompt batches, without the head, take long enough to wait for asleep.
+    return run_sequence(groups,count,steps,n+1,head);
 }

@@ -7,66 +7,159 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
-#define TILE 128
+#ifdef FUSE_HC
+#define ROW_TILE 128
+#define TOKEN_TILE 128
 #define TOKEN_PANELS 4
-layout(local_size_x=2*TILE) in;
+#elif defined(SMALL_TILE)
+#define ROW_TILE 64
+#define TOKEN_TILE 64
+#define TOKEN_PANELS 2
+#else
+#ifndef ROW_TILE
+#define ROW_TILE 128
+#endif
+#ifndef TOKEN_TILE
+#define TOKEN_TILE 128
+#endif
+#ifndef TOKEN_PANELS
+#define TOKEN_PANELS 4
+#endif
+#endif
+#ifdef FUSED_SECOND
+#define ACC_PANELS (TOKEN_PANELS*4)
+#else
+#define ACC_PANELS (TOKEN_PANELS*2)
+#endif
+layout(local_size_x=2*ROW_TILE) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
-layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,batch;} p;
 #ifdef COMPACT_BACKBONE
 #include "tile_dot.glsl"
 layout(constant_id=0) const uint format=44;
 #endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
-shared uint a_tile[TILE*36], b_tile[TILE*36];
-#include "qwen4_matrix_half.glsl"
-#ifdef COMPACT_BACKBONE
-// Four weights of a block as binary16, with each format's block factors
-// (as qwen4_routed_wmma).
-uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
-    if(fmt==G_IQ3S || fmt==G_IQ3XXS) {
-        float scale=block.d*block.factors.x*(fmt==G_IQ3S ? 1.0 : 0.5);
-        return scaled_bytes(block.codes[j],true,scale,0);
-    }
-    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
-        return scaled_bytes(block.codes[j],true,block.d*0.25*block.factors[j/4],0);
-    if(fmt==G_Q4 || fmt==G_Q5) return scaled_bytes(block.codes[j],false,block.factors.x,block.factors.y);
-    return scaled_bytes(block.codes[j],true,fmt==G_Q6 ? block.factors[j/4] : block.d,0);
-}
+shared uint a_tile[TOKEN_TILE*36], b_tile[ROW_TILE*36];
+#ifdef FUSED_SECOND
+shared uint b2_tile[ROW_TILE*36];
 #endif
+#include "qwen4_matrix_half.glsl"
 void main() {
     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
-    uint row=(linear/gl_NumWorkGroups.y)*TILE,token=(linear%gl_NumWorkGroups.y)*TILE;
+    uint row=(linear/gl_NumWorkGroups.y)*ROW_TILE,token=(linear%gl_NumWorkGroups.y)*TOKEN_TILE;
+#ifdef FUSE_HC
+    uint channel=row/4;
+#endif
     uint blocks=p.cols/32;
-    MAT(float,gl_MatrixUseAccumulator) acc[8];
-    [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    MAT(float,gl_MatrixUseAccumulator) acc[ACC_PANELS];
+    [[unroll]] for(uint i=0;i<ACC_PANELS;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     for(uint k=0;k<blocks;k+=2) {
         uint r=tid/2,kb=k+tid%2;
+#ifdef FUSE_HC
+        uint wr=(r/32)*2048+channel+r%32;
+#else
         uint wr=row+r;
+#endif
 #ifdef COMPACT_BACKBONE
         uint fmt=(format&255)-32;
+        bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
         QuantBlock quant;
         load_quant_block(p.a,fmt,wr*blocks+kb,quant);
 #else
         uint wi=wr*blocks+kb,tile=p.a+(wi/32)*272,wl=wi%32;
         float ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
 #endif
-        uint q=p.qx+((token+r)*blocks+kb)*10;
-        float xs=uintBitsToFloat(w[q]);
         [[unroll]] for(uint j=0;j<8;j++) {
 #ifdef COMPACT_BACKBONE
-            uvec2 b=weight_pair(quant,fmt,j);
+            float ws=asymmetric ? quant.factors.x : fmt==G_Q6 ? quant.factors[j/4] : quant.d;
+            uvec2 b=scaled_bytes(quant.codes[j],!asymmetric,ws,asymmetric ? quant.factors.y : 0.0);
 #else
             uvec2 b=scaled_bytes(private_words[tile+wl+32*j],true,ws,0);
 #endif
             uint at=r*36+(tid%2)*16+j*2;
-            uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
-            a_tile[at]=a.x; a_tile[at+1]=a.y;
             b_tile[at]=b.x; b_tile[at+1]=b.y;
         }
+#ifdef FUSED_SECOND
+#if !defined(COMPACT_BACKBONE)
+        uint wi2=wr*blocks+kb,tile2=p.b+(wi2/32)*272,wl2=wi2%32;
+        float ws2=unpackHalf2x16(private_words[tile2+256+wl2/2])[wl2%2];
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uvec2 b2=scaled_bytes(private_words[tile2+wl2+32*j],true,ws2,0);
+            uint at=r*36+(tid%2)*16+j*2;
+            b2_tile[at]=b2.x; b2_tile[at+1]=b2.y;
+        }
+#endif
+#endif
+#if TOKEN_TILE == 2*ROW_TILE && !defined(FUSE_HC)
+        uint t=tid;
+        for(uint kb2=0;kb2<2;kb2++) {
+#ifdef PARTIAL_WINDOW
+            if(token+t < p.batch) {
+#endif
+            uint q=p.qx+((token+t)*blocks+k+kb2)*10;
+            float xs=uintBitsToFloat(w[q]);
+            [[unroll]] for(uint j=0;j<8;j++) {
+                uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
+                uint at=t*36+kb2*16+j*2;
+                a_tile[at]=a.x; a_tile[at+1]=a.y;
+            }
+#ifdef PARTIAL_WINDOW
+            } else {
+                [[unroll]] for(uint j=0;j<8;j++) {
+                    uint at=t*36+kb2*16+j*2;
+                    a_tile[at]=0; a_tile[at+1]=0;
+                }
+            }
+#endif
+        }
+#else
+#ifdef PARTIAL_WINDOW
+        if(token+r < p.batch) {
+#endif
+        uint q=p.qx+((token+r)*blocks+kb)*10;
+        float xs=uintBitsToFloat(w[q]);
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
+            uint at=r*36+(tid%2)*16+j*2;
+            a_tile[at]=a.x; a_tile[at+1]=a.y;
+        }
+#ifdef PARTIAL_WINDOW
+        } else {
+            [[unroll]] for(uint j=0;j<8;j++) {
+                uint at=r*36+(tid%2)*16+j*2;
+                a_tile[at]=0; a_tile[at+1]=0;
+            }
+        }
+#endif
+#endif
         barrier();
         [[unroll]] for(uint k16=0;k16<4;k16++) {
+#ifdef FUSE_HC
+            MAT(float16_t,gl_MatrixUseA) a[2];
+            [[unroll]] for(uint i=0;i<2;i++)
+                coopMatLoad(a[i],a_tile,((wave/2)*32+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint stream=0;stream<4;stream++) {
+                MAT(float16_t,gl_MatrixUseB) b;
+                coopMatLoad(b,b_tile,(stream*32+(wave%2)*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for(uint i=0;i<2;i++) acc[stream*2+i]=coopMatMulAdd(a[i],b,acc[stream*2+i]);
+            }
+#elif defined(FUSED_SECOND)
+            MAT(float16_t,gl_MatrixUseB) b1[2], b2[2];
+            [[unroll]] for(uint j=0;j<2;j++) {
+                coopMatLoad(b1[j],b_tile,((wave/2)*32+j*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b2[j],b2_tile,((wave/2)*32+j*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) {
+                MAT(float16_t,gl_MatrixUseA) a;
+                coopMatLoad(a,a_tile,((wave%2)*(TOKEN_PANELS*16)+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for(uint j=0;j<2;j++) {
+                    acc[i*4+j*2+0]=coopMatMulAdd(a,b1[j],acc[i*4+j*2+0]);
+                    acc[i*4+j*2+1]=coopMatMulAdd(a,b2[j],acc[i*4+j*2+1]);
+                }
+            }
+#else
             MAT(float16_t,gl_MatrixUseB) b[2];
             [[unroll]] for(uint j=0;j<2;j++)
                 coopMatLoad(b[j],b_tile,((wave/2)*32+j*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
@@ -75,15 +168,44 @@ void main() {
                 coopMatLoad(a,a_tile,((wave%2)*(TOKEN_PANELS*16)+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for(uint j=0;j<2;j++) acc[i*2+j]=coopMatMulAdd(a,b[j],acc[i*2+j]);
             }
+#endif
         }
         barrier();
     }
+#ifdef FUSE_HC
+    [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=token+(wave/2)*32+i*16+2*e+lane/16,c=channel+(wave%2)*16+lane%16;
+        float mixed=0.0;
+        [[unroll]] for(uint stream=0;stream<4;stream++) {
+            float x=uintBitsToFloat(w[p.x+(t*4+stream)*2048+c]);
+            mixed+=x*(1.0/(1.0+exp(-acc[stream*2+i][e])));
+        }
+        w[p.outvec+t*2048+c]=floatBitsToUint(mixed*0.25);
+    }
+#elif defined(FUSED_SECOND)
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
         uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef PARTIAL_WINDOW
+        if(t >= p.batch || r >= p.rows) continue;
+#endif
+        uint at=t*p.rows+r;
+        float gate=acc[i*4+j*2+0][e],up=acc[i*4+j*2+1][e];
+        if(p.inv!=0) { float inv=uintBitsToFloat(w[p.inv+t]); gate*=inv; up*=inv; }
+        float v=gate/(1.0+exp(-gate))*up;
+        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
+        w[p.outvec+at]=floatBitsToUint(v);
+    }
+#else
+    [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef PARTIAL_WINDOW
+        if(t >= p.batch || r >= p.rows) continue;
+#endif
         uint at=t*p.rows+r;
         float v=acc[i*2+j][e];
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
         if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
         w[p.outvec+at]=floatBitsToUint(v);
     }
+#endif
 }

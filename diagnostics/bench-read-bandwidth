@@ -1,13 +1,10 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
+require_relative '../lib/citri/engine/qwen4/strixhalo/compute'
 wave32 = ARGV.delete('--wave32')
 sweep = ARGV.delete('--sweep')
 deferred = ARGV.delete('--defer-neighbors')
-# --repeat N reads the allocation N times per submission, so the submission
-# and readback (about 80 us) weigh 1/N as much, as in a decode schedule.
-repeat = (i = ARGV.index('--repeat')) ? Integer(ARGV.slice!(i,2).last) : 1
-abort "usage: #{$0} [--sweep] [--wave32] [--defer-neighbors] [--repeat N]" unless ARGV.empty? && repeat >= 1
-vk = Citri::Engine::MuseGlimmer15::RX7900XTX::Compute
+abort "usage: #{$0} [--sweep] [--wave32] [--defer-neighbors]" unless ARGV.empty?
+vk = Citri::Engine::Qwen4::StrixHalo::Compute
 bytes = 512*1024**2
 groups = bytes/65536
 shader = File.expand_path('../build/read_bandwidth.spv',__dir__)
@@ -36,22 +33,23 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
   end
   vk.check(vk.upload(ctx))
   code = File.binread(shader)
+  # Pattern i records schedule mode i, numbered across kinds since the
+  # patterns are not schedules of the model; pattern 0 is the first schedule.
   modes = patterns.map.with_index do |(_,pattern,shift),i|
+    mode = vk::Mode.of(i / vk::SUBTYPES, i % vk::SUBTYPES)
     add = wave32 ? :add_wave32_variant : :add_variant
     vk.check(vk.public_send(add,ctx,code,code.bytesize,2,[pattern,shift].pack('L2')))
-    vk.check(vk.begin_extra(ctx,i-1)) unless i.zero?
+    vk.check(vk.begin_extra(ctx,mode)) unless i.zero?
     # Match dispatch counts between the local and whole-allocation passes.
     passes = deferred && pattern!=0 ? 1<<shift : 1
     per_pass = groups/passes
-    repeat.times do
-      passes.times do |phase|
-        args = [bytes/16,phase,phase*per_pass].pack('L3').ljust(64,"\0")
-        vk.record(ctx,i+1,args,per_pass)
-      end
+    passes.times do |phase|
+      args = [bytes/16,phase,phase*per_pass].pack('L3').ljust(64,"\0")
+      vk.record(ctx,i+1,args,per_pass)
     end
     vk.output(ctx,bytes,groups*16)
     vk.check(vk.finish(ctx))
-    i.zero? ? 0 : i+1
+    mode
   end
   chain = [ctx]
   samples = Array.new(modes.size) { [] }
@@ -70,12 +68,12 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
         abort "varying subgroup sizes: #{waves.inspect}" unless waves.size==1
         subgroups[i] = waves.first
         abort "requested wave32, observed #{waves.inspect}" if wave32 && waves != [32]
-        puts "subgroup #{waves.join(',')}, 512 MiB device-local reads#{" #{repeat} times per submission" if repeat > 1}, submission and checksum readback included" if round.zero? && i.zero?
+        puts "subgroup #{waves.join(',')}, 512 MiB device-local reads, submission and checksum readback included" if round.zero? && i.zero?
       end
     end
   end
   samples.each_with_index do |times,i|
-    rates = times.map { |sec| repeat*bytes/sec/1e9 }.sort
+    rates = times.map { |sec| bytes/sec/1e9 }.sort
     puts "%-40s %7.1f GB/s (quartiles %.1f, %.1f), wave%d, checksum verified" %
       [patterns[i].first,rates[rates.size/2],rates[rates.size/4],rates[3*rates.size/4],subgroups[i]]
   end

@@ -1,0 +1,132 @@
+require_relative 'base'
+require_relative 'native'
+
+class Citri::Engine::Qwen4::StrixHalo
+  module Compute
+    # The server owns these resources across requests. Release children before their device.
+    class Lifetime
+      def initialize = @cleanup = []
+      def defer(&cleanup) = @cleanup << cleanup
+      def close
+        @cleanup.pop.call until @cleanup.empty?
+      end
+    end
+
+    # Schedule modes: a kind (Kind, from compute.h) in the top 8 bits and a
+    # subtype in the low 24. Prompt batches encode their width in the subtype,
+    # so arbitrary Strix Halo widths (768, 512, 256, coalesced tails) are direct
+    # schedule slots. Full last-layer prompt schedules use a separate kind.
+    module Mode
+      MAX_ROWS = SUBTYPES - 1
+
+      def self.of(kind, subtype = 0) = kind << 24 | subtype
+
+      def self.prefill(rows)
+        return DECODE if rows == 1
+        raise ArgumentError, "prefill rows must be between 2 and #{MAX_ROWS}, not #{rows}" unless rows.is_a?(Integer) && rows.between?(2, MAX_ROWS)
+        of(Kind::PREFILL, rows)
+      end
+
+      def self.full_last(rows)
+        raise ArgumentError, "full-last rows must be between 1 and #{MAX_ROWS}, not #{rows}" unless rows.is_a?(Integer) && rows.between?(1, MAX_ROWS)
+        of(Kind::FULL_LAST, rows)
+      end
+
+      def self.head_prompt = of(Kind::PREFILL, 1)
+
+      def self.inject(rows)
+        raise ArgumentError, "injection rows must be between 1 and #{MAX_ROWS}, not #{rows}" unless rows.is_a?(Integer) && rows.between?(1, MAX_ROWS)
+        of(Kind::INJECT, rows)
+      end
+
+      def self.verify(rows)
+        return DECODE if rows == 1
+        raise ArgumentError, "verification takes 2 to 8 rows, not #{rows}" unless rows.between?(2, 8)
+        of(Kind::VERIFY, rows)
+      end
+
+      def self.commit(rows)
+        raise ArgumentError, "commits take 1 to 8 rows, not #{rows}" unless rows.between?(1, 8)
+        of(Kind::COMMIT, rows)
+      end
+
+      DECODE = of(Kind::PREFILL)
+      HEAD_PROMPT = of(Kind::PREFILL, 1)
+      SAVE = of(Kind::SAVE)
+      RESTORE = of(Kind::RESTORE)
+      FEATURES = of(Kind::FEATURES)
+      # Host checkpoints use compact staging. Absolute-position target KV stays on the GPU.
+      STATE_OUT = of(Kind::STATE_OUT)
+      STATE_IN = of(Kind::STATE_IN)
+      NONE = of(Kind::NONE)
+    end
+
+    def self.record_state_transfers(ctx, ranges)
+      [[Mode::STATE_OUT,:output],[Mode::STATE_IN,:input]].each do |mode,method|
+        check(begin_extra(ctx, mode))
+        ranges.each { |offset,words| public_send(method,ctx,offset*4,words*4) }
+        check(finish(ctx))
+      end
+    end
+
+    def self.read_state(arena, ranges)
+      ranges.map { |offset,words| arena[offset*4,words*4] }
+    end
+
+    def self.write_state(arena, ranges, data)
+      ranges.each_with_index do |(offset,words),i|
+        arena[offset*4,words*4] = data ? data.fetch(i) : "\0" * (words*4)
+      end
+    end
+
+    class TransferArena
+      attr_reader :bytesize
+
+      def initialize(ctx, ranges)
+        @ctx = ctx
+        spans = []
+        ranges.sort.each do |start, length|
+          finish = start + length
+          if spans.empty? || start > spans.last.last
+            spans << [start, finish]
+          else
+            spans.last[1] = [spans.last.last, finish].max
+          end
+        end
+        bytes = spans.map { |start, finish| [4*start, 4*(finish-start)] }
+        @bytesize = bytes.sum(&:last)
+        Compute.check(Compute.compact_staging(ctx, bytes.flatten.pack('Q*'), bytes.size))
+      end
+
+      def [](offset, length) = pointer(offset,length)[0,length]
+
+      def []=(offset, length, value)
+        pointer(offset,length)[0,length] = value
+      end
+
+      # Validate the entire transfer span before a native producer writes into it.
+      def pointer(offset, length)
+        Compute.transfer_address(@ctx, offset, length)
+      end
+    end
+
+    # VK_ERROR_OUT_OF_DEVICE_MEMORY: the arenas exceed the VRAM budget.
+    OUT_OF_DEVICE_MEMORY = -2
+
+    def self.check(status)
+      raise 'GPU memory is full: lower --context-size or --gpu-sessions, or pass --disable-draft' if status == OUT_OF_DEVICE_MEMORY
+      raise "Vulkan returned #{status}" unless status.zero?
+    end
+
+    def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
+      raise RangeError unless bytes.between?(1, 2**32 - 1)
+      handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index)
+      lifetime&.defer { free(handle) }
+      begin
+        yield handle, mapped(handle)
+      ensure
+        free(handle) unless lifetime
+      end
+    end
+  end
+end

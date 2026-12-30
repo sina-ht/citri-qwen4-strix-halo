@@ -15,8 +15,9 @@ static double ggml_matvec_median(int type, int cols, int rows, const void *weigh
     char device[256] = {};
     if (!ggml_backend_vk_reg() || ggml_backend_vk_get_device_count() == 0) return -1;
     ggml_backend_vk_get_device_description(0, device, sizeof(device));
-    if (!strstr(device, "7900 XTX")) {
-        std::fprintf(stderr, "expected RX 7900 XTX, GGML selected %s\n", device);
+    if (!strstr(device, "8060S") && !strstr(device, "8050S") && !strstr(device, "8040S") &&
+        !strstr(device, "890M") && !strstr(device, "STRIX_HALO")) {
+        std::fprintf(stderr, "expected a Strix Halo GPU, GGML selected %s\n", device);
         return -1;
     }
     auto backend = ggml_backend_vk_init(0);
